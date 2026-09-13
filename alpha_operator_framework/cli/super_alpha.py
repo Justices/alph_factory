@@ -15,6 +15,7 @@ from alpha_operator_framework.generation.super_alpha import (
 )
 from alpha_operator_framework.infrastructure.maintenance import open_alpha_database
 from alpha_operator_framework.platform.simulation_tracker import SimulationTracker
+from cnhkmcp.transport import SubmissionUncertainError
 
 DEFAULT_CONFIG_PATH = (
     Path(__file__).resolve().parents[2] / "configs" / "alpha-factory.yaml"
@@ -87,12 +88,13 @@ async def simulate_super(
                 response.raise_for_status()
                 location = response.headers.get("Location")
                 if not location:
-                    raise RuntimeError("platform did not return a simulation Location")
+                    raise SubmissionUncertainError("Submission outcome unknown: platform returned no Location; reconcile before resubmitting.")
                 return location
 
-            batch_id = SimulationTracker(
+            tracker = SimulationTracker(
                 database, submit=submit, fetch=lambda _: ({}, 0), detail=lambda _: {}
-            ).submit([task], settings)
+            )
+            batch_id = await asyncio.to_thread(tracker.submit, [task], settings)
             results.append(
                 {
                     "candidate_sha": candidate["candidate_sha"],

@@ -67,7 +67,7 @@ async def _poll_until_terminal(
         remaining = deadline - _monotonic()
         if remaining <= 0:
             raise TimeoutError(f"simulation batch {batch_id} did not reach a terminal state within {max_wait_seconds}s")
-        await _sleep(min(poll_interval, remaining))
+        await _sleep(min(max(poll_interval, payload.get("retry_after", 0.0)), remaining))
 
 
 def _usable_result_row(row: dict[str, Any]) -> dict[str, Any]:

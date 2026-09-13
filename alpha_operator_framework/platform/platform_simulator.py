@@ -10,18 +10,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Union
 
-import requests
-
 from alpha_operator_framework.database.repository import AlphaDatabase
 from alpha_operator_framework.domain.families import Task
 from alpha_operator_framework.platform.rate_limiter import AdaptiveRateLimiter
 from cnhkmcp.session_manager import BrainSessionManager
+from cnhkmcp.transport import SubmissionUncertainError, retry_after_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -89,58 +90,36 @@ class BrainPlatformSimulator:
         base_url: str = DEFAULT_BASE_URL,
         database: Optional[AlphaDatabase] = None,
         rate_limiter: Optional[AdaptiveRateLimiter] = None,
+        client: Any = None,
     ) -> None:
-        self.session_manager = session_manager or BrainSessionManager()
+        if client is None:
+            from cnhkmcp.untracked.platform_functions import brain_client, _VendorBrainApiClient
+            from cnhkmcp.session_manager import make_managed_client
+            client = make_managed_client(_VendorBrainApiClient, session_manager) if session_manager else brain_client
+        self.client = client
+        self.session_manager = session_manager
         self.base_url = base_url.rstrip("/")
         self.database = database
         self.rate_limiter = rate_limiter or AdaptiveRateLimiter()
-        self.session = requests.Session()
-        self.session_manager.hydrate(self.session)
+        self.session = client.session
+        self._authenticated_at = float("-inf")
+        self._pending_locations: dict[str, str] = {}
 
     def ensure_authenticated(self) -> None:
-        """确保当前连接会话已成功认证且有效。
+        """复用托管认证，短期内避免重复验证会话。"""
+        if time.monotonic() - self._authenticated_at < 60:
+            return
+        asyncio.run(self.client.ensure_authenticated())
+        self._authenticated_at = time.monotonic()
 
-        若失效则尝试多次重新登录并序列化存储 Cookie。
-        """
-        logger.info("检查 WorldQuant BRAIN 平台会话身份认证有效性...")
-        if not self.session.cookies:
-            self.session_manager.hydrate(self.session)
-
-        # 校验会话有效性
-        try:
-            resp = self.session.get(f"{self.base_url}/users/self", timeout=15)
-            if resp.status_code == 200:
-                logger.info("BRAIN 平台 Session 会话依然有效")
-                return
-        except Exception:
-            pass
-
-        # 尝试重新认证
-        logger.info("Session 缺失或失效，正在重新发起 WorldQuant BRAIN 平台登录认证...")
-        email, password = self.session_manager.credentials()
-        resp = None
-        for attempt in range(3):
-            try:
-                resp = self.session.post(
-                    f"{self.base_url}/authentication",
-                    auth=(email, password),
-                    timeout=45,
-                )
-                if resp.status_code in (200, 201):
-                    break
-            except Exception as e:
-                logger.warning("平台登录认证尝试失败 (第 %d/3 次): %s", attempt + 1, e)
-                if attempt == 2:
-                    raise e
-                time.sleep(2.0)
-
-        if not resp or resp.status_code not in (200, 201):
-            err = resp.text[:200] if resp else "No response"
-            code = resp.status_code if resp else "N/A"
-            raise RuntimeError(f"BRAIN 平台认证失败 ({code}): {err}")
-
-        self.session_manager.persist(self.session)
-        logger.info("BRAIN 平台认证成功: %s", email)
+    def _get(self, url: str, timeout: float = 20):
+        response = self.session.get(url, timeout=timeout)
+        if response.status_code == 401:
+            self._authenticated_at = float("-inf")
+            self.ensure_authenticated()
+            response = self.session.get(url, timeout=timeout)
+        response.raise_for_status()
+        return response
 
     def submit_batch(
         self,
@@ -197,31 +176,16 @@ class BrainPlatformSimulator:
         # 单个 simulation 直接发 dict，多个发 list
         post_body = payload if len(payload) > 1 else payload[0]
         
-        resp = None
-        for attempt in range(3):
-            try:
-                resp = self.session.post(f"{self.base_url}/simulations", json=post_body, timeout=90)
-                if resp.status_code in (200, 201, 202):
-                    break
-                elif resp.status_code == 429:
-                    logger.warning("触发平台限速 429，休眠 5s 后重试...")
-                    time.sleep(5.0)
-                else:
-                    break
-            except Exception as e:
-                logger.warning("提交回测批次出错 (第 %d/3 次): %s", attempt + 1, e)
-                if attempt == 2:
-                    raise e
-                time.sleep(3.0)
-
-        if not resp or resp.status_code not in (200, 201, 202):
-            err_msg = resp.text[:300] if resp else "No response"
-            status = resp.status_code if resp else "N/A"
-            raise RuntimeError(f"平台模拟任务提交失败 ({status}): {err_msg}")
+        resp = self.session.post(f"{self.base_url}/simulations", json=post_body, timeout=90)
+        if resp.status_code == 401:
+            self._authenticated_at = float("-inf")
+            self.ensure_authenticated()
+            resp = self.session.post(f"{self.base_url}/simulations", json=post_body, timeout=90)
+        resp.raise_for_status()
 
         location = resp.headers.get("Location")
         if not location:
-            raise RuntimeError("平台未返回模拟 Location 标头")
+            raise SubmissionUncertainError("Submission outcome unknown: platform returned no Location; reconcile before resubmitting.")
 
         logger.info("批次提交成功。进度重定向地址: %s", location)
         return location
@@ -245,21 +209,21 @@ class BrainPlatformSimulator:
         self.ensure_authenticated()
 
         url = _normalize_platform_url(self.base_url, location)
-        start_time = time.time()
+        start_time = time.monotonic()
         logger.info("开始轮询计算进度，Location=%s", location)
 
         while True:
-            elapsed = time.time() - start_time
-            if elapsed > max_wait_seconds:
+            elapsed = time.monotonic() - start_time
+            if elapsed >= max_wait_seconds:
                 raise TimeoutError(f"等待平台回测完成超时 ({max_wait_seconds}s)")
 
-            resp = self.session.get(url, timeout=20)
+            resp = self._get(url, timeout=min(20, max_wait_seconds - elapsed))
             if resp.status_code not in (200, 202):
                 raise RuntimeError(f"轮询回测进度失败 ({resp.status_code}): {resp.text[:200]}")
 
             progress_data = resp.json() if resp.text else {}
             status = str(progress_data.get("status") or "").upper()
-            retry_after = float(resp.headers.get("Retry-After", poll_interval))
+            retry_after = retry_after_seconds(resp.headers.get("Retry-After"), poll_interval)
 
             # 1. 单任务直接返回了 alpha ID
             if progress_data.get("alpha"):
@@ -281,7 +245,7 @@ class BrainPlatformSimulator:
                 )
 
             # 等待建议重试时间
-            time.sleep(max(1.0, min(retry_after, 5.0)))
+            time.sleep(min(max(1.0, retry_after), max(0.0, max_wait_seconds - (time.monotonic() - start_time))))
 
         # 3. 批量任务解析 children
         children = progress_data.get("children") or []
@@ -296,7 +260,10 @@ class BrainPlatformSimulator:
 
             # 轮询单个 child 直到获得 alpha_id
             for _ in range(30):
-                c_resp = self.session.get(child_url, timeout=20)
+                remaining = max_wait_seconds - (time.monotonic() - start_time)
+                if remaining <= 0:
+                    raise TimeoutError(f"等待子任务完成超时; location={location}")
+                c_resp = self._get(child_url, timeout=min(20, remaining))
                 if c_resp.status_code == 200:
                     c_json = c_resp.json()
                     c_status = str(c_json.get("status") or "").upper()
@@ -310,7 +277,8 @@ class BrainPlatformSimulator:
                         if c_json.get("message"):
                             logger.warning(f"Child simulation message: {c_json.get('message')}")
                         break
-                time.sleep(2.0)
+                c_resp.raise_for_status()
+                time.sleep(min(max(1.0, retry_after_seconds(c_resp.headers.get("Retry-After"), 2.0)), max(0.0, max_wait_seconds - (time.monotonic() - start_time))))
 
         logger.info("批量拉取所有子任务详情完成，实际成功获取 %d 个因子数据", len(results))
         return results
@@ -319,7 +287,7 @@ class BrainPlatformSimulator:
         """拉取指定 Alpha ID 在平台的完整绩效详情。"""
         self.ensure_authenticated()
         logger.info("从平台拉取 Alpha %s 详情...", alpha_id)
-        resp = self.session.get(f"{self.base_url}/alphas/{alpha_id}", timeout=20)
+        resp = self._get(f"{self.base_url}/alphas/{alpha_id}")
         if resp.status_code != 200:
             raise RuntimeError(f"获取 Alpha {alpha_id} 详情失败 ({resp.status_code}): {resp.text[:200]}")
         return resp.json()
@@ -375,9 +343,20 @@ class BrainPlatformSimulator:
                 for t in chunk
             ]
             logger.info("执行切片队列: [%d/%d]", i + len(chunk), total_tasks)
+            chunk_decays = [
+                t.meta.get("recommended_decay", decay) if isinstance(t, Task) else t.get("decay", decay)
+                for t in chunk
+            ]
+            batch_key = json.dumps([chunk_exprs, chunk_decays, settings], sort_keys=True)
             try:
-                location = self.submit_batch(chunk, settings)
+                location = self._pending_locations.get(batch_key)
+                if location is None:
+                    location = self.submit_batch(chunk, settings)
+                    self._pending_locations[batch_key] = location
                 raw_details_list = self.poll_batch(location, max_wait_seconds=max_wait_seconds)
+                if len(raw_details_list) != len(chunk):
+                    raise RuntimeError(f"Temporary incomplete platform results; resume location={location}")
+                self._pending_locations.pop(batch_key, None)
 
                 for idx, details in enumerate(raw_details_list):
                     aid = str(details.get("id") or "")

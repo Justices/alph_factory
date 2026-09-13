@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 from alpha_operator_framework.infrastructure.maintenance import open_alpha_database
 from alpha_operator_framework.platform.simulation_tracker import SimulationTracker
+from cnhkmcp.transport import SubmissionUncertainError, retry_after_seconds
 
 DEFAULT_CONFIG_PATH = (
     Path(__file__).resolve().parents[2] / "configs" / "alpha-factory.yaml"
@@ -42,9 +43,7 @@ def _platform_tracker(database: Any, *, submit: Any) -> SimulationTracker:
             normalize_platform_url(brain_client.base_url, location)
         )
         response.raise_for_status()
-        return response.json() if response.text else {}, float(
-            response.headers.get("Retry-After", 0)
-        )
+        return response.json() if response.text else {}, retry_after_seconds(response.headers.get("Retry-After"))
 
     def detail(alpha_id: str) -> dict[str, Any]:
         response = brain_client.session.get(
@@ -119,14 +118,10 @@ async def simulate(
                     response.raise_for_status()
                     location = response.headers.get("Location")
                     if not location:
-                        raise RuntimeError(
-                            "platform did not return a simulation Location"
-                        )
+                        raise SubmissionUncertainError("Submission outcome unknown: platform returned no Location; reconcile before resubmitting.")
                     return location
 
-                batch_id = _platform_tracker(database, submit=submit).submit(
-                    batch, settings
-                )
+                batch_id = await asyncio.to_thread(_platform_tracker(database, submit=submit).submit, batch, settings)
                 results.append(
                     {
                         "simulation_batch_id": batch_id,
@@ -145,8 +140,9 @@ async def poll_simulation_batch(batch_id: int, config_path: Path) -> dict[str, A
     await brain_client.ensure_authenticated()
     database = open_alpha_database(config_path)
     try:
-        batch = _platform_tracker(database, submit=lambda _: "").poll(batch_id)
-        return {"batch": batch, "results": database.get_simulation_results(batch_id)}
+        tracker = _platform_tracker(database, submit=lambda _: "")
+        batch = await asyncio.to_thread(tracker.poll, batch_id)
+        return {"batch": batch, "results": database.get_simulation_results(batch_id), "retry_after": tracker.next_poll_delay(batch)}
     finally:
         database.close()
 

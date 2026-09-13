@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 
 from alpha_operator_framework.platform.platform_simulator import BrainPlatformSimulator
 
@@ -15,6 +16,9 @@ class _Response:
     text = "failure"
     headers: dict[str, str] = {}
 
+    def raise_for_status(self):
+        pass
+
     def json(self):
         return {"status": "FAILED", "error": {"code": "INVALID_SIMULATION", "message": "expression rejected"}}
 
@@ -25,7 +29,7 @@ class _Session:
 
 
 def test_poll_batch_preserves_platform_failure_details() -> None:
-    simulator = BrainPlatformSimulator(session_manager=_SessionManager())
+    simulator = BrainPlatformSimulator(client=SimpleNamespace(session=_Session()))
     simulator.session = _Session()
     simulator.ensure_authenticated = lambda: None
 
@@ -34,7 +38,7 @@ def test_poll_batch_preserves_platform_failure_details() -> None:
 
 
 def test_simulate_batch_preserves_eight_task_shards_and_truncation():
-    simulator = BrainPlatformSimulator(session_manager=_SessionManager())
+    simulator = BrainPlatformSimulator(client=SimpleNamespace(session=_Session()))
     calls = []
     def submit(tasks, settings):
         calls.append((len(tasks), dict(settings)))

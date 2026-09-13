@@ -18,6 +18,7 @@ from typing import Any, Iterator
 
 import requests
 from requests.cookies import create_cookie
+from cnhkmcp.transport import send_with_policy
 
 try:
     import fcntl
@@ -159,7 +160,7 @@ class ManagedRequestsSession(requests.Session):
         self._brain_session_manager = manager
 
     def send(self, request: Any, **kwargs: Any) -> requests.Response:
-        response = super().send(request, **kwargs)
+        response = send_with_policy(super().send, request, **kwargs)
         self._brain_session_manager.persist(self)
         return response
 
@@ -179,14 +180,22 @@ def make_managed_client(real_client_class: type, manager: BrainSessionManager | 
 
         async def is_authenticated(self) -> bool:
             session_manager.hydrate(self.session)
-            return await real_client_class.is_authenticated(self)
+            if not self.session.cookies:
+                return False
+            response = self.session.get(f"{self.base_url}/users/self")
+            if response.status_code == 401:
+                return False
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise RuntimeError(f"Unexpected authentication check status: {response.status_code}")
+            return True
 
         async def authenticate(self, email: str | None = None, password: str | None = None) -> dict[str, Any]:
             if not email or not password:
                 email, password = session_manager.credentials()
             with session_manager.locked():
                 session_manager.hydrate(self.session)
-                if await real_client_class.is_authenticated(self):
+                if await self.is_authenticated():
                     self.auth_credentials = {"email": email, "password": password}
                     return {"user": {"email": email}, "status": "authenticated",
                             "message": "Reused shared BRAIN session", "reused_session": True}

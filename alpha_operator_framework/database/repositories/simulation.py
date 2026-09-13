@@ -59,6 +59,16 @@ class SimulationRepository(BaseRepository):
         conn.commit()
         return batch_id
 
+    def claim_simulation_submission(self, batch_id: int) -> bool:
+        """Atomically claim a created batch before sending a non-idempotent POST."""
+        connection = self._get_connection()
+        cursor = connection.execute(
+            "UPDATE simulation_batches SET status='submitting', updated_at=? WHERE id=? AND status='created'",
+            (self._timestamp(), batch_id),
+        )
+        connection.commit()
+        return cursor.rowcount == 1
+
     def attach_platform_batch(self, batch_id: int, platform_batch_id: str, platform_location: str) -> None:
         """关联真实平台返回的批次 ID 与查询 Location."""
         now = self._timestamp()
@@ -164,4 +174,3 @@ class SimulationRepository(BaseRepository):
         return [r["strategy"] for r in rows]
 
     list_backtest_records = list_backtest_record_strategies
-

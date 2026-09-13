@@ -225,6 +225,8 @@ class ResearchBatchWorker:
         the next polling opportunity, rather than consuming the transient
         network-retry budget.
         """
+        if "submission outcome unknown" in str(error or "").lower():
+            return False
         if isinstance(error, Exception):
             response = getattr(error, "response", None)
             status_code = getattr(
@@ -248,6 +250,8 @@ class ResearchBatchWorker:
     def _is_retryable_result_error(error: str | None) -> bool:
         """Keep transport and service availability failures in the persisted retry queue."""
         text = (error or "").lower()
+        if "submission outcome unknown" in text:
+            return False
         markers = (
             "timeout",
             "timed out",

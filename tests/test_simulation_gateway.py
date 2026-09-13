@@ -87,3 +87,23 @@ def test_without_completion_preserves_submission_rows(monkeypatch) -> None:
     rows = asyncio.run(gateway.simulate([], Namespace(), wait_for_completion=False))
 
     assert rows == [{"simulation_batch_id": 3, "status": "submitted"}]
+
+
+def test_gateway_uses_platform_wait_before_next_poll(monkeypatch):
+    from alpha_operator_framework.platform import simulation_gateway as gateway
+    polls = iter([
+        {"batch": {"status": "running"}, "results": [], "retry_after": 35},
+        {"batch": {"status": "completed"}, "results": []},
+    ])
+    sleeps = []
+
+    async def poll(*args):
+        return next(polls)
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(gateway, "poll_simulation_batch", poll)
+    monkeypatch.setattr(gateway, "_sleep", sleep)
+    asyncio.run(gateway._poll_until_terminal(7, Path("unused"), poll_interval=5, max_wait_seconds=60))
+    assert sleeps == [35]
