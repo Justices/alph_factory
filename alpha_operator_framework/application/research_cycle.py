@@ -131,11 +131,11 @@ class ResearchCycleUseCase:
             for candidate in round_.candidates:
                 self._event(EventType.CANDIDATE_GENERATED, round_.round_id, {"candidate": asdict(candidate)})
 
-        logger.info("启动策略筛选打分器 (策略=%s, 随机种子=%d)...", request.policy.selection_strategy, request.seed)
+        logger.info("启动候选筛选器 (策略=%s, 随机种子=%d)...", request.policy.selection_strategy, request.seed)
         decisions = round_.select(build_selector(request.policy), request.knowledge, random.Random(request.seed))
         
         selected_count = sum(decision.selected for decision in decisions)
-        logger.info("因子打分筛选完毕。共筛选出 %d 个优选因子，淘汰 %d 个因子 (总预算=%d)",
+        logger.info("候选筛选完成。共入队 %d 个因子，未入队 %d 个因子 (总预算=%d)",
                     selected_count, len(decisions) - selected_count, request.policy.max_backtests)
 
         if self.alpha_database is not None:
@@ -143,8 +143,9 @@ class ResearchCycleUseCase:
 
         if self.event_store is not None:
             from alpha_operator_framework.core.events import EventType
-            for decision in decisions:
-                self._event(EventType.CANDIDATE_SCORED, round_.round_id, {"candidate_id": decision.candidate_id, "selected": decision.selected, "score_components": dict(decision.score_components)})
+            if request.policy.selection_strategy != "task_pool":
+                for decision in decisions:
+                    self._event(EventType.CANDIDATE_SCORED, round_.round_id, {"candidate_id": decision.candidate_id, "selected": decision.selected, "score_components": dict(decision.score_components)})
             self._event(EventType.BATCH_ALLOCATED, round_.round_id, {"selected_count": selected_count, "max_backtests": request.policy.max_backtests})
         
         self.research_repository.save_round(round_)

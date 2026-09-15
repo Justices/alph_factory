@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .round import ResearchPolicy
-from .selection import DiversitySelector, ThompsonSelector, UcbSelector, WeightedStratifiedSelector
+from .selection import DiversitySelector, TaskPoolSelector, ThompsonSelector, UcbSelector, WeightedStratifiedSelector
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,7 @@ class PolicySnapshot:
         if budget <= 0:
             logger.error("解析策略失败：max_backtests 必须为正整数 (当前为: %d)", budget)
             raise ValueError("max_backtests must be positive")
-        if strategy not in {"weighted_stratified", "thompson", "ucb", "diversity"}:
+        if strategy not in {"weighted_stratified", "thompson", "ucb", "diversity", "task_pool"}:
             logger.error("解析策略失败：不支持的选择策略 selection_strategy=%s", strategy)
             raise ValueError("selection_strategy is invalid")
         weights = dict(data.get("weights", {}))
@@ -179,6 +179,7 @@ def build_selector(policy: ResearchPolicy):
         "ucb": UcbSelector,
         "diversity": DiversitySelector,
         "d_optimal": DiversitySelector,
+        "task_pool": TaskPoolSelector,
     }
     logger.info("正在构建因子筛选选择器... 策略算法: %s", policy.selection_strategy)
     try:

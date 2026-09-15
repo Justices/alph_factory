@@ -11,6 +11,31 @@ from .round import Candidate, KnowledgeSnapshot, ResearchPolicy, SelectionDecisi
 logger = logging.getLogger(__name__)
 
 
+class TaskPoolSelector:
+    """Queue a pre-grouped construction batch without knowledge scoring."""
+
+    name = "task_pool"
+
+    def select(
+        self,
+        candidates: Sequence[Candidate],
+        policy: ResearchPolicy,
+        knowledge: KnowledgeSnapshot,
+        random_source: Any,
+    ) -> list[SelectionDecision]:
+        del policy, knowledge, random_source
+        return [
+            SelectionDecision(
+                candidate_id=candidate.candidate_id,
+                selected=True,
+                score_components={},
+                reason="Queued in task pool without scoring",
+                policy_name=self.name,
+            )
+            for candidate in candidates
+        ]
+
+
 class WeightedStratifiedSelector:
     """基于加权证据评分、在结构配额约束下选出最优候选因子的选择器。
 

@@ -76,6 +76,32 @@ def test_rolling_capacity_queue_selects_the_configured_window_for_one_logical_ro
     assert policy.family_quotas == {}
 
 
+def test_multistage_first_and_second_order_candidates_use_the_unscored_task_pool() -> None:
+    raw = ConstructionStrategyConfig(
+        "raw", "raw_first_order", ("first_order",),
+        StructuralConstraint(exact=1), StructuralConstraint(exact=1),
+        source="raw_fields", stage=1,
+    )
+    second = ConstructionStrategyConfig(
+        "second", "group_second_order", ("group",),
+        StructuralConstraint(exact=2), StructuralConstraint(exact=1),
+        source="qualified_candidates", stage=2,
+    )
+    plan = ConstructionPlan((raw, second), rolling_capacity_queue=True)
+    candidates = [
+        _candidate(1, "raw_first_order/first_order/depth-1/fields-1", "raw"),
+        _candidate(2, "group_second_order/group/depth-2/fields-1", "second"),
+    ]
+
+    policy = ResearchLoopCoordinator._policy_for_candidates(
+        ResearchPolicy("USA", "TOP3000", 1), candidates, plan, {},
+    )
+
+    assert policy.selection_strategy == "task_pool"
+    assert policy.max_backtests == 2
+    assert policy.family_quotas == {}
+
+
 class LoopDatabase:
     def __init__(self, candidates):
         self.pending = list(candidates)

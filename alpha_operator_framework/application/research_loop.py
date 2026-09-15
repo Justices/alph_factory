@@ -293,11 +293,26 @@ class ResearchLoopCoordinator:
         candidates: Sequence[Candidate],
         plan: ConstructionPlan,
     ) -> list[Candidate]:
-        """Bound scoring/audit volume without imposing a stage backtest quota."""
+        """Bound a scheduling window without imposing a stage backtest quota."""
         window_size = plan.platform_batch_size * plan.selection_window_batches
+        if ResearchLoopCoordinator._uses_unscored_task_pool(candidates, plan):
+            return list(candidates)[:window_size]
         return sorted(
             candidates, key=lambda item: (item.family, item.candidate_id),
         )[:window_size]
+
+    @staticmethod
+    def _uses_unscored_task_pool(
+        candidates: Sequence[Candidate],
+        plan: ConstructionPlan,
+    ) -> bool:
+        """Use FIFO task pools for the first two stages of a multi-stage plan."""
+        stages = {config.strategy_id: config.stage for config in plan.strategies}
+        return (
+            any(stage > 1 for stage in stages.values())
+            and bool(candidates)
+            and all(stages.get(candidate.origin_strategy) in {1, 2} for candidate in candidates)
+        )
 
     @staticmethod
     def _catalog_family_quotas(plan: ConstructionPlan) -> dict[str, int]:
@@ -374,6 +389,13 @@ class ResearchLoopCoordinator:
         plan: ConstructionPlan,
         selected_counts: dict[str, int],
     ) -> ResearchPolicy:
+        if ResearchLoopCoordinator._uses_unscored_task_pool(candidates, plan):
+            return replace(
+                policy,
+                max_backtests=len(candidates),
+                family_quotas={},
+                selection_strategy="task_pool",
+            )
         if plan.coverage.enabled:
             from collections import Counter
             return replace(policy, max_backtests=len(candidates),
